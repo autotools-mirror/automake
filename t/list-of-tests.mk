@@ -712,6 +712,7 @@ t/ltinstloc.sh \
 t/ltlibobjs.sh \
 t/ltlibsrc.sh \
 t/ltorder.sh \
+t/ltorder-dirs.sh \
 t/m4-inclusion.sh \
 t/maintclean-vpath.sh \
 t/maintclean.sh \

@@ -98,6 +98,7 @@ sub handle_install ();
 sub handle_java ();
 sub handle_languages ();
 sub handle_libraries ();
+sub handle_install_order ();
 sub handle_libtool ();
 sub handle_link_dependencies ();
 sub handle_ltlibraries ();
@@ -3073,6 +3074,128 @@ sub handle_ltlibraries ()
 	       . "archiver requires 'AM_PROG_AR' in '$configure_ac'")
 	}
     }
+}
+
+# handle_install_order ()
+# -----------------------
+# Libtool relinks a library or program at install time against the
+# *installed* copies of the libtool libraries it links with.  So when
+# two install-*LTLIBRARIES / install-*PROGRAMS targets live in the same
+# Makefile, the one whose objects link against libraries of the other
+# must not run before it, or "make -j install" fails (randomly) with
+# "cannot find -lfoo" or links against stale installed copies.
+# (automake bug#7328, Debian bug#704225.)
+#
+# We derive the needed ordering from the _LIBADD and _LDADD variables,
+# and keep the historical, coarser rule that everything else installed
+# from this Makefile is installed after lib_LTLIBRARIES and
+# nobase_lib_LTLIBRARIES, unless that would introduce a cycle.
+sub handle_install_order ()
+{
+  # Return the install target for a PROGRAMS or LTLIBRARIES variable,
+  # or undef if its contents are not installed.
+  my $install_target = sub {
+    my ($varname) = @_;
+    my ($prefix, $primary) = $varname =~ /^(.*)_(PROGRAMS|LTLIBRARIES)$/
+      or return undef;
+    return undef
+      if $prefix =~ /^(?:nobase_)?(?:dist_|nodist_)?(?:EXTRA|noinst|check)$/;
+    return "install-$prefix$primary";
+  };
+
+  # Canonical spelling of a reference to a libtool library built by
+  # this Makefile, so that "libfoo.la", "./libfoo.la",
+  # "$(builddir)/libfoo.la", and "$(top_builddir)/DIR/libfoo.la" all
+  # compare equal.
+  my $normalize = sub {
+    my ($f) = @_;
+    $f =~ s{^\$[({](?:abs_)?builddir[)}]/+}{};
+    if ($relative_dir eq '.')
+      {
+	$f =~ s{^\$[({](?:abs_)?top_builddir[)}]/+}{};
+      }
+    else
+      {
+	$f =~ s{^\$[({](?:abs_)?top_builddir[)}]/+\Q$relative_dir\E/+}{};
+      }
+    $f =~ s{^(?:\./+)+}{};
+    return $f;
+  };
+
+  # Which install target installs each libtool library?
+  my %lib_target;
+  foreach my $var (variables 'LTLIBRARIES')
+    {
+      my $target = &$install_target ($var->name) or next;
+      foreach my $lib ($var->value_as_list_recursive)
+	{
+	  next if $lib =~ /^\@.*\@$/;
+	  $lib_target{&$normalize ($lib)} = $target;
+	}
+    }
+
+  # Dependency graph between install targets.
+  my %deps;
+  my @targets;
+  foreach my $var (variables ('PROGRAMS'), variables ('LTLIBRARIES'))
+    {
+      my $target = &$install_target ($var->name) or next;
+      push @targets, $target;
+      my $addvar = $var->name =~ /_PROGRAMS$/ ? '_LDADD' : '_LIBADD';
+      foreach my $obj ($var->value_as_list_recursive)
+	{
+	  next if $obj =~ /^\@.*\@$/;
+	  $obj =~ s/\$\(EXEEXT\)$//;
+	  my $v = var (canonicalize ($obj) . $addvar) or next;
+	  foreach my $dep ($v->value_as_list_recursive)
+	    {
+	      next unless $dep =~ /\.la$/;
+	      my $dtarget = $lib_target{&$normalize ($dep)} or next;
+	      $deps{$target}{$dtarget} = 1 unless $dtarget eq $target;
+	    }
+	}
+    }
+
+  my $reaches;
+  $reaches = sub {
+    my ($from, $to, $seen) = @_;
+    return 1 if $from eq $to;
+    return 0 if $seen->{$from}++;
+    foreach my $next (keys %{$deps{$from} || {}})
+      {
+	return 1 if &$reaches ($next, $to, $seen);
+      }
+    return 0;
+  };
+
+  # Historical behaviour: install the "main" libraries first.
+  foreach my $libvar ('lib_LTLIBRARIES', 'nobase_lib_LTLIBRARIES')
+    {
+      next unless var $libvar;
+      my $ltarget = &$install_target ($libvar);
+      foreach my $target (@targets)
+	{
+	  next if $target eq $ltarget;
+	  next if &$reaches ($ltarget, $target, {});
+	  $deps{$target}{$ltarget} = 1;
+	}
+    }
+
+  foreach my $target (sort keys %deps)
+    {
+      foreach my $dtarget (sort keys %{$deps{$target}})
+	{
+	  if (&$reaches ($dtarget, $target, {}))
+	    {
+	      # Mutual dependencies between two directories: nothing we
+	      # can do at this level, but don't make it worse.
+	      next;
+	    }
+	  $output_rules .= "$target: $dtarget\n";
+	}
+    }
+  $output_rules .= "\n" if %deps;
+  undef $reaches;  # Break the closure's reference cycle.
 }
 
 # See if any _SOURCES variable were misspelled.
@@ -8364,29 +8487,8 @@ sub generate_makefile
   do_check_merge_target;
   handle_all ($makefile);
 
-  # FIXME: Gross!
-  my $have_lt1 = !!var("lib_LTLIBRARIES");
-  my $have_lt2 = !!var("nobase_lib_LTLIBRARIES");
-  for my $var (variables("PROGRAMS"), variables("LTLIBRARIES"))
-    {
-      if ($var->name eq "lib_LTLIBRARIES"
-          || $var->name eq "nobase_lib_LTLIBRARIES"
-          || substr($var->name, 0, 7) eq "noinst_")
-        {
-          next;
-        }
-      my $shortname = $var->name;
-      $shortname =~ tr{_}{}d;
-      if ($have_lt1)
-        {
-          $output_rules .= "install-$shortname: install-libLTLIBRARIES\n\n";
-        }
-      if ($have_lt2)
-        {
-          $output_rules .= "install-$shortname: install-nobase_libLTLIBRARIES\n\n";
-        }
-    }
-
+  # Must come after handle_programs and handle_ltlibraries.
+  handle_install_order;
   handle_install;
   handle_clean ($makefile);
   handle_factored_dependencies;
